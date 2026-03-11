@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>3D Flock</title>
+  <style>
+    * { margin: 0; padding: 0; box-sizing: border-box; }
+    body { overflow: hidden; background: #0a0a0a; }
+    #flock-canvas {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 100%;
+      height: 100%;
+      z-index: 0;
+    }
+    #title {
+      position: fixed;
+      top: 20px;
+      left: 24px;
+      z-index: 1;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      font-size: 14px;
+      color: rgba(255, 255, 255, 0.4);
+      pointer-events: none;
+      letter-spacing: 0.05em;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js"
+      }
+    }
+  </script>
+</head>
+<body>
+  <div id="title">3D Flock</div>
+  <canvas id="flock-canvas"></canvas>
+
+  <script type="module">
+    import * as THREE from 'three';
+
+    const palette = {
+      col1: [0.20, 0.24, 0.50],
+      col2: [0.30, 0.18, 0.44],
+      col3: [0.16, 0.28, 0.40],
+      strength: 1.0,
+    };
+
+    const BIRD_VERT = `
+      attribute float aFlapPhase;
+      uniform float uTime;
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+
+      void main() {
+        vec3 pos = position;
+
+        float wingDist = abs(pos.z);
+        float wingAmount = smoothstep(0.15, 1.3, wingDist);
+
+        float flapAngle = sin(uTime * 7.0 + aFlapPhase) * 0.55 * wingAmount;
+
+        float tipFlex = smoothstep(0.7, 1.3, wingDist);
+        flapAngle += sin(uTime * 7.0 + aFlapPhase + 0.8) * 0.3 * tipFlex;
+
+        float c = cos(flapAngle);
+        float s = sin(flapAngle);
+        float newY = pos.y * c - abs(pos.z) * s;
+        float newZ = sign(pos.z) * (abs(pos.z) * c + pos.y * s);
+        pos.y = newY;
+        pos.z = newZ;
+
+        vec4 worldPos = modelMatrix * instanceMatrix * vec4(pos, 1.0);
+        vWorldPos = worldPos.xyz;
+        vNormal = normalize((modelMatrix * instanceMatrix * vec4(normal, 0.0)).xyz);
+        gl_Position = projectionMatrix * viewMatrix * worldPos;
+      }
+    `;
+
+    const BIRD_FRAG = `
+      precision highp float;
+      varying vec3 vNormal;
+      varying vec3 vWorldPos;
+
+      uniform vec3 uColor;
+      uniform vec3 uHighlight;
+      uniform vec3 uShadow;
+      uniform vec3 uLightDir;
+      uniform vec3 uBgColor;
+      uniform float uFogNear;
+      uniform float uFogFar;
+
+      void main() {
+        vec3 normal = normalize(vNormal);
+        float NdotL = dot(normal, uLightDir);
+
+        vec3 col;
+        if (NdotL > 0.3)
+          col = uHighlight;
+        else if (NdotL > -0.1)
+          col = uColor;
+        else
+          col = uShadow;
+
+        vec3 viewDir = normalize(cameraPosition - vWorldPos);
+        float rim = 1.0 - max(dot(viewDir, normal), 0.0);
+        col += smoothstep(0.6, 1.0, rim) * uHighlight * 0.25;
+
+        float dist = length(cameraPosition - vWorldPos);
+        float fog = smoothstep(uFogNear, uFogFar, dist);
+        col = mix(col, uBgColor, fog);
+
+        gl_FragColor = vec4(col, (1.0 - fog) * 0.65);
+      }
+    `;
+
+    // Boids parameters
+    const BOID_COUNT = 150;
+    const MAX_SPEED = 0.02;
+    const MAX_FORCE = 0.002;
+    const SEPARATION_DIST = 2.0;
+    const ALIGNMENT_DIST = 8.0;
+    const COHESION_DIST = 10.0;
+    const SEPARATION_WEIGHT = 1.8;
+    const ALIGNMENT_WEIGHT = 1.2;
+    const COHESION_WEIGHT = 0.5;
+    const MOUSE_AVOID_DIST = 6.0;
+    const MOUSE_AVOID_WEIGHT = 2.5;
+
+    const canvas = document.getElementById('flock-canvas');
+    const renderer = new THREE.WebGLRenderer({ canvas, alpha: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+
+    let w = window.innerWidth;
+    let h = window.innerHeight;
+    renderer.setSize(w, h);
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(50, w / h, 0.1, 500);
+    camera.position.set(0, 0, 40);
+    camera.lookAt(0, 0, 0);
+
+    const s = palette.strength;
+    const colors = {
+      bg: new THREE.Color(0.039, 0.039, 0.039),
+      color: new THREE.Color(palette.col1[0] * s * 0.8, palette.col1[1] * s * 0.8, palette.col1[2] * s * 0.8),
+      highlight: new THREE.Color(palette.col2[0] * s + 0.1, palette.col2[1] * s + 0.08, palette.col2[2] * s + 0.12),
+      shadow: new THREE.Color(palette.col3[0] * s * 0.4, palette.col3[1] * s * 0.4, palette.col3[2] * s * 0.5),
+    };
+
+    // Background plane
+    const bgGeo = new THREE.PlaneGeometry(2, 2);
+    const bgMat = new THREE.ShaderMaterial({
+      vertexShader: `void main() { gl_Position = vec4(position, 1.0); }`,
+      fragmentShader: `
+        precision highp float;
+        uniform vec3 uBgColor;
+        void main() { gl_FragColor = vec4(uBgColor, 1.0); }
+      `,
+      uniforms: { uBgColor: { value: colors.bg } },
+      depthTest: false,
+      depthWrite: false,
+    });
+    const bgPlane = new THREE.Mesh(bgGeo, bgMat);
+    bgPlane.renderOrder = -1;
+    bgPlane.frustumCulled = false;
+    scene.add(bgPlane);
+
+    // Bird geometry
+    function makeBirdGeo() {
+      const geo = new THREE.BufferGeometry();
+
+      const beak   = [1.1,  0.02, 0.0];
+      const headT  = [0.7,  0.14, 0.0];
+      const headB  = [0.7, -0.04, 0.0];
+      const headL  = [0.7,  0.05, 0.08];
+      const headR  = [0.7,  0.05,-0.08];
+
+      const chestT = [0.2,  0.16, 0.0];
+      const chestB = [0.2, -0.08, 0.0];
+      const chestL = [0.2,  0.04, 0.12];
+      const chestR = [0.2,  0.04,-0.12];
+
+      const midT   = [-0.2, 0.12, 0.0];
+      const midB   = [-0.2,-0.06, 0.0];
+      const midL   = [-0.2, 0.03, 0.10];
+      const midR   = [-0.2, 0.03,-0.10];
+
+      const tailBaseL = [-0.6, 0.04, 0.06];
+      const tailBaseR = [-0.6, 0.04,-0.06];
+      const tailBaseT = [-0.6, 0.08, 0.0];
+
+      const tailTipL  = [-1.0, 0.05, 0.25];
+      const tailTipR  = [-1.0, 0.05,-0.25];
+      const tailTipMid = [-1.1, 0.07, 0.0];
+
+      const wRootF = [0.1,  0.04, 0.0];
+      const wRootB = [-0.3, 0.03, 0.0];
+
+      const wMidL  = [-0.1, 0.06, 0.9];
+      const wMidR  = [-0.1, 0.06,-0.9];
+
+      const wTipL  = [-0.35, 0.04, 1.3];
+      const wTipR  = [-0.35, 0.04,-1.3];
+
+      const wTrailL = [-0.4, 0.02, 0.7];
+      const wTrailR = [-0.4, 0.02,-0.7];
+
+      function tri(a, b, c) {
+        return [...a, ...b, ...c];
+      }
+
+      const verts = [
+        // HEAD
+        ...tri(beak, headT, headL),
+        ...tri(beak, headL, headB),
+        ...tri(beak, headB, headR),
+        ...tri(beak, headR, headT),
+
+        // HEAD TO CHEST
+        ...tri(headT, chestT, headL),
+        ...tri(headL, chestT, chestL),
+        ...tri(headB, headL, chestB),
+        ...tri(headL, chestL, chestB),
+        ...tri(headT, headR, chestT),
+        ...tri(headR, chestR, chestT),
+        ...tri(headB, chestB, headR),
+        ...tri(headR, chestB, chestR),
+
+        // CHEST TO MID
+        ...tri(chestT, midT, chestL),
+        ...tri(chestL, midT, midL),
+        ...tri(chestB, chestL, midB),
+        ...tri(chestL, midL, midB),
+        ...tri(chestT, chestR, midT),
+        ...tri(chestR, midR, midT),
+        ...tri(chestB, midB, chestR),
+        ...tri(chestR, midB, midR),
+
+        // MID TO TAIL BASE
+        ...tri(midT, tailBaseT, midL),
+        ...tri(midL, tailBaseT, tailBaseL),
+        ...tri(midB, midL, tailBaseL),
+        ...tri(midT, midR, tailBaseT),
+        ...tri(midR, tailBaseR, tailBaseT),
+        ...tri(midB, tailBaseR, midR),
+
+        // TAIL FAN
+        ...tri(tailBaseL, tailTipL, tailTipMid),
+        ...tri(tailBaseL, tailTipMid, tailBaseR),
+        ...tri(tailBaseR, tailTipMid, tailTipR),
+        ...tri(tailBaseL, tailTipMid, tailTipL),
+        ...tri(tailBaseR, tailBaseL, tailTipMid),
+        ...tri(tailBaseR, tailTipR, tailTipMid),
+
+        // LEFT WING
+        ...tri(wRootF, chestL, wMidL),
+        ...tri(chestL, wRootB, wMidL),
+        ...tri(wRootF, wMidL, chestL),
+        ...tri(chestL, wMidL, wRootB),
+        ...tri(wMidL, wTipL, wTrailL),
+        ...tri(wMidL, wTrailL, wRootB),
+        ...tri(wMidL, wTrailL, wTipL),
+
+        // RIGHT WING
+        ...tri(wRootF, wMidR, chestR),
+        ...tri(chestR, wMidR, wRootB),
+        ...tri(wRootF, chestR, wMidR),
+        ...tri(chestR, wRootB, wMidR),
+        ...tri(wMidR, wTrailR, wTipR),
+        ...tri(wMidR, wRootB, wTrailR),
+        ...tri(wMidR, wTipR, wTrailR),
+      ];
+
+      geo.setAttribute('position', new THREE.BufferAttribute(new Float32Array(verts), 3));
+      geo.computeVertexNormals();
+      return geo;
+    }
+
+    const birdGeo = makeBirdGeo();
+    const flapPhases = new Float32Array(BOID_COUNT);
+    for (let i = 0; i < BOID_COUNT; i++) {
+      flapPhases[i] = Math.random() * Math.PI * 2;
+    }
+    const flapAttr = new THREE.InstancedBufferAttribute(flapPhases, 1);
+    birdGeo.setAttribute('aFlapPhase', flapAttr);
+
+    const birdMat = new THREE.ShaderMaterial({
+      vertexShader: BIRD_VERT,
+      fragmentShader: BIRD_FRAG,
+      uniforms: {
+        uTime: { value: 0 },
+        uColor: { value: colors.color },
+        uHighlight: { value: colors.highlight },
+        uShadow: { value: colors.shadow },
+        uLightDir: { value: new THREE.Vector3(0.3, 0.7, 0.5).normalize() },
+        uBgColor: { value: colors.bg },
+        uFogNear: { value: 25.0 },
+        uFogFar: { value: 70.0 },
+      },
+      transparent: true,
+      depthWrite: false,
+      side: THREE.DoubleSide,
+    });
+
+    const instancedMesh = new THREE.InstancedMesh(birdGeo, birdMat, BOID_COUNT);
+    instancedMesh.frustumCulled = false;
+    scene.add(instancedMesh);
+
+    // World bounds
+    const viewWidth = 50;
+    let viewHeight = (h / w) * viewWidth;
+    const viewDepth = 50;
+
+    // Initialise boids in pre-formed flocks
+    const boids = [];
+    const NUM_FLOCKS = 3 + Math.floor(Math.random() * 5);
+    const flockWeights = [];
+    for (let f = 0; f < NUM_FLOCKS; f++) {
+      const r = Math.random();
+      flockWeights.push(r < 0.2 ? 5.0 + Math.random() * 5.0 : 0.3 + Math.random() * 1.5);
+    }
+    const totalWeight = flockWeights.reduce((a, b) => a + b, 0);
+    const flockSizes = flockWeights.map(fw => Math.max(3, Math.round((fw / totalWeight) * BOID_COUNT)));
+    const countDiff = BOID_COUNT - flockSizes.reduce((a, b) => a + b, 0);
+    flockSizes[0] = Math.max(3, flockSizes[0] + countDiff);
+
+    for (let f = 0; f < NUM_FLOCKS; f++) {
+      const cx = (Math.random() - 0.5) * viewWidth * 0.8;
+      const cy = (Math.random() - 0.5) * viewHeight * 0.8;
+      const cz = 15 - Math.random() * 35;
+      const vx = (Math.random() - 0.5) * MAX_SPEED * 1.5;
+      const vy = (Math.random() - 0.5) * MAX_SPEED * 1.5;
+      const vz = (Math.random() - 0.5) * MAX_SPEED * 1.5;
+
+      const count = Math.min(flockSizes[f], BOID_COUNT - boids.length);
+      for (let i = 0; i < count; i++) {
+        boids.push({
+          pos: new THREE.Vector3(
+            cx + (Math.random() - 0.5) * 12,
+            cy + (Math.random() - 0.5) * 8,
+            cz + (Math.random() - 0.5) * 6,
+          ),
+          vel: new THREE.Vector3(
+            vx + (Math.random() - 0.5) * MAX_SPEED * 0.5,
+            vy + (Math.random() - 0.5) * MAX_SPEED * 0.5,
+            vz + (Math.random() - 0.5) * MAX_SPEED * 0.5,
+          ),
+          acc: new THREE.Vector3(),
+        });
+      }
+    }
+
+    // Mouse tracking in 3D space
+    let mouseWorld = new THREE.Vector3(999, 999, 0);
+    let mouseActive = false;
+
+    document.addEventListener('mousemove', (e) => {
+      const nx = (e.clientX / window.innerWidth) * 2 - 1;
+      const ny = -(e.clientY / window.innerHeight) * 2 + 1;
+      mouseWorld.set(nx * viewWidth * 0.5, ny * viewHeight * 0.3, 0);
+      mouseActive = true;
+    });
+    document.addEventListener('mouseleave', () => { mouseActive = false; });
+
+    // Resize
+    window.addEventListener('resize', () => {
+      w = window.innerWidth;
+      h = window.innerHeight;
+      viewHeight = (h / w) * viewWidth;
+      renderer.setSize(w, h);
+      camera.aspect = w / h;
+      camera.updateProjectionMatrix();
+    });
+
+    // Temp vectors for boids math
+    const steer = new THREE.Vector3();
+    const diff = new THREE.Vector3();
+    const avgVel = new THREE.Vector3();
+    const avgPos = new THREE.Vector3();
+
+    function updateBoids() {
+      const hw = viewWidth * 0.55, hh = viewHeight * 0.55, hd = viewDepth * 0.5;
+
+      for (let i = 0; i < boids.length; i++) {
+        const boid = boids[i];
+        boid.acc.set(0, 0, 0);
+
+        let sepCount = 0, aliCount = 0, cohCount = 0;
+        const sepForce = new THREE.Vector3();
+        avgVel.set(0, 0, 0);
+        avgPos.set(0, 0, 0);
+
+        for (let j = 0; j < boids.length; j++) {
+          if (i === j) continue;
+          const other = boids[j];
+          const d = boid.pos.distanceTo(other.pos);
+
+          if (d < SEPARATION_DIST && d > 0) {
+            diff.subVectors(boid.pos, other.pos).normalize().divideScalar(d);
+            sepForce.add(diff);
+            sepCount++;
+          }
+          if (d < ALIGNMENT_DIST) {
+            avgVel.add(other.vel);
+            aliCount++;
+          }
+          if (d < COHESION_DIST) {
+            avgPos.add(other.pos);
+            cohCount++;
+          }
+        }
+
+        // Separation
+        if (sepCount > 0) {
+          sepForce.divideScalar(sepCount).normalize().multiplyScalar(MAX_SPEED);
+          sepForce.sub(boid.vel);
+          if (sepForce.length() > MAX_FORCE) sepForce.normalize().multiplyScalar(MAX_FORCE);
+          boid.acc.add(sepForce.multiplyScalar(SEPARATION_WEIGHT));
+        }
+
+        // Alignment
+        if (aliCount > 0) {
+          avgVel.divideScalar(aliCount).normalize().multiplyScalar(MAX_SPEED);
+          steer.copy(avgVel).sub(boid.vel);
+          if (steer.length() > MAX_FORCE) steer.normalize().multiplyScalar(MAX_FORCE);
+          boid.acc.add(steer.multiplyScalar(ALIGNMENT_WEIGHT));
+        }
+
+        // Cohesion
+        if (cohCount > 0) {
+          avgPos.divideScalar(cohCount);
+          steer.copy(avgPos).sub(boid.pos).normalize().multiplyScalar(MAX_SPEED).sub(boid.vel);
+          if (steer.length() > MAX_FORCE) steer.normalize().multiplyScalar(MAX_FORCE);
+          boid.acc.add(steer.multiplyScalar(COHESION_WEIGHT));
+        }
+
+        // Random direction changes
+        if (Math.random() < 0.001) {
+          const impulse = new THREE.Vector3(
+            (Math.random() - 0.5) * MAX_SPEED * 1.5,
+            (Math.random() - 0.5) * MAX_SPEED * 1.5,
+            (Math.random() - 0.5) * MAX_SPEED * 1.0,
+          );
+          boid.vel.add(impulse);
+        }
+
+        // Gentle wandering force
+        boid.acc.x += (Math.random() - 0.5) * MAX_FORCE * 0.15;
+        boid.acc.y += (Math.random() - 0.5) * MAX_FORCE * 0.15;
+        boid.acc.z += (Math.random() - 0.5) * MAX_FORCE * 0.1;
+
+        // Mouse avoidance
+        if (mouseActive) {
+          const md = boid.pos.distanceTo(mouseWorld);
+          if (md < MOUSE_AVOID_DIST) {
+            steer.subVectors(boid.pos, mouseWorld).normalize().multiplyScalar(MAX_SPEED);
+            steer.sub(boid.vel);
+            if (steer.length() > MAX_FORCE * 3) steer.normalize().multiplyScalar(MAX_FORCE * 3);
+            boid.acc.add(steer.multiplyScalar(MOUSE_AVOID_WEIGHT));
+          }
+        }
+
+        // Boundary nudge
+        const margin = 5;
+        const boundForce = 0.001;
+        if (boid.pos.x > hw - margin) boid.acc.x -= boundForce;
+        if (boid.pos.x < -hw + margin) boid.acc.x += boundForce;
+        if (boid.pos.y > hh - margin) boid.acc.y -= boundForce;
+        if (boid.pos.y < -hh + margin) boid.acc.y += boundForce;
+        if (boid.pos.z > hd) boid.acc.z -= boundForce;
+        if (boid.pos.z < -hd) boid.acc.z += boundForce;
+      }
+
+      // Apply velocities
+      for (const boid of boids) {
+        boid.vel.add(boid.acc);
+        if (boid.vel.length() > MAX_SPEED) boid.vel.normalize().multiplyScalar(MAX_SPEED);
+        boid.pos.add(boid.vel);
+      }
+
+      // Respawn birds that leave the visible area
+      const hw2 = viewWidth * 0.55, hh2 = viewHeight * 0.55, hd2 = viewDepth * 0.5;
+      const killDist = Math.max(hw2, hh2) * 1.2;
+      for (let i = 0; i < boids.length; i++) {
+        const b = boids[i];
+        if (Math.abs(b.pos.x) > killDist || Math.abs(b.pos.y) > killDist || b.pos.z > hd2 + 15 || b.pos.z < -hd2 - 20) {
+          const edge = Math.floor(Math.random() * 4);
+          let ex, ey;
+          if (edge === 0) { ex = -hw2 * 1.05; ey = (Math.random() - 0.5) * viewHeight * 0.8; }
+          else if (edge === 1) { ex = hw2 * 1.05; ey = (Math.random() - 0.5) * viewHeight * 0.8; }
+          else if (edge === 2) { ex = (Math.random() - 0.5) * viewWidth * 0.8; ey = -hh2 * 1.05; }
+          else { ex = (Math.random() - 0.5) * viewWidth * 0.8; ey = hh2 * 1.05; }
+
+          let joined = false;
+          for (let j = 0; j < boids.length; j++) {
+            if (j === i) continue;
+            const other = boids[j];
+            const d = Math.abs(other.pos.x - ex) + Math.abs(other.pos.y - ey);
+            if (d < 10 && Math.abs(other.pos.x) > hw2 * 0.8) {
+              b.pos.set(
+                other.pos.x + (Math.random() - 0.5) * 4,
+                other.pos.y + (Math.random() - 0.5) * 3,
+                other.pos.z + (Math.random() - 0.5) * 2,
+              );
+              b.vel.copy(other.vel);
+              b.vel.x += (Math.random() - 0.5) * 0.005;
+              b.vel.y += (Math.random() - 0.5) * 0.005;
+              joined = true;
+              break;
+            }
+          }
+
+          if (!joined) {
+            b.pos.set(ex, ey, 5 - Math.random() * 20);
+            b.vel.set(
+              -Math.sign(ex) * (0.01 + Math.random() * 0.01),
+              -Math.sign(ey) * (0.005 + Math.random() * 0.01),
+              (Math.random() - 0.5) * 0.005,
+            );
+          }
+        }
+      }
+    }
+
+    const dummy = new THREE.Object3D();
+    const up = new THREE.Vector3(0, 1, 0);
+    const forward = new THREE.Vector3();
+    const lookTarget = new THREE.Vector3();
+    const lookMatrix = new THREE.Matrix4();
+    const geoRotation = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), Math.PI / 2);
+
+    function updateInstances() {
+      for (let i = 0; i < boids.length; i++) {
+        const boid = boids[i];
+        dummy.position.copy(boid.pos);
+
+        forward.copy(boid.vel);
+        if (forward.lengthSq() > 0.0001) {
+          forward.normalize();
+          lookTarget.copy(boid.pos).add(forward);
+          lookMatrix.lookAt(dummy.position, lookTarget, up);
+          dummy.quaternion.setFromRotationMatrix(lookMatrix);
+          dummy.quaternion.multiply(geoRotation);
+
+          const bankAngle = -boid.acc.z * 15;
+          const bankQuat = new THREE.Quaternion().setFromAxisAngle(forward, bankAngle);
+          dummy.quaternion.premultiply(bankQuat);
+        }
+
+        const sc = 0.15 + ((i * 7 + 13) % 17) / 17 * 0.45;
+        dummy.scale.set(sc, sc, sc);
+
+        dummy.updateMatrix();
+        instancedMesh.setMatrixAt(i, dummy.matrix);
+      }
+      instancedMesh.instanceMatrix.needsUpdate = true;
+    }
+
+    let time = 0;
+
+    function animate() {
+      requestAnimationFrame(animate);
+      time += 0.016;
+      birdMat.uniforms.uTime.value = time;
+      updateBoids();
+      updateInstances();
+      renderer.render(scene, camera);
+    }
+
+    animate();
+  </script>
+</body>
+</html>
